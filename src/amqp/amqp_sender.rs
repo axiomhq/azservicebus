@@ -2,12 +2,12 @@ use fe2o3_amqp::link::DetachError;
 use fe2o3_amqp_management::error::Error as ManagementError;
 use fe2o3_amqp_types::messaging::Outcome;
 use fe2o3_amqp_types::primitives::Array;
+use futures_util::FutureExt;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use tokio::sync::{Mutex, mpsc};
 use url::Url;
 
-use crate::authorization::service_bus_claim;
 use crate::core::RecoverableTransport;
 use crate::primitives::error::RetryError;
 use crate::sealed::Sealed;
@@ -58,27 +58,36 @@ impl RecoverableTransport for AmqpSender {
         let mut connection_scope = self.connection_scope.lock().await;
         connection_scope.recover().await?;
 
-        let endpoint = format!("{}/{}", self.service_endpoint, self.entity_path);
-        let resource = endpoint.clone();
-        connection_scope
-            .request_refreshable_authorization_using_cbs(
-                self.id,
-                endpoint,
-                resource,
-                vec![service_bus_claim::SEND.to_string()],
+        // Recovery attaches a new link, as a link the remote has closed stays closed.
+        let (id, sender, cbs_command_sender) = connection_scope
+            .open_sender_link(
+                &self.service_endpoint,
+                &self.entity_path,
+                &self.identifier_str,
             )
             .await?;
-        self.sender
-            .detach_then_resume_on_session(&connection_scope.session.handle)
-            .await?;
-        self.management_link = connection_scope
+        let old_id = std::mem::replace(&mut self.id, id);
+        let old_sender = std::mem::replace(&mut self.sender, sender);
+        // An error means the CBS event loop has stopped, and its refreshers with it.
+        let _ = cbs_command_sender
+            .send(amqp_cbs_link::Command::RemoveAuthorizationRefresher(old_id))
+            .await;
+        // Replaced links are closed rather than dropped, so the remote's replies still reach them.
+        if let Err(error) = old_sender.close().await {
+            log::debug!("Closing the replaced sender link: {error}");
+        }
+        let management_link = connection_scope
             .open_management_link(
                 &self.service_endpoint,
                 &self.entity_path,
                 &self.identifier_str,
             )
             .await?;
-        self.cbs_command_sender = connection_scope.cbs_link.command_sender().clone();
+        let old_management_link = std::mem::replace(&mut self.management_link, management_link);
+        if let Err(error) = old_management_link.close().await {
+            log::debug!("Closing the replaced management link: {error}");
+        }
+        self.cbs_command_sender = cbs_command_sender;
         Ok(())
     }
 }
@@ -99,16 +108,23 @@ impl AmqpSender {
     ) -> Result<(), AmqpSendError> {
         let outcome = loop {
             match &mut batch.state {
-                BatchEnvelopeState::NotSent => match &mut batch.sendable {
-                    SendableEnvelope::Single(sendable) => {
-                        let fut = self.sender.send_batchable_ref(sendable).await?;
-                        batch.state = BatchEnvelopeState::Sent(fut);
+                BatchEnvelopeState::NotSent => {
+                    // A Detach waits unread until a send, so the link is replaced before the transfer.
+                    if let Some(error) = self.sender.on_detach().now_or_never() {
+                        log::debug!("Replacing a sender link the remote has detached: {error}");
+                        self.recover().await?;
                     }
-                    SendableEnvelope::Batch(sendable) => {
-                        let fut = self.sender.send_batchable_ref(sendable).await?;
-                        batch.state = BatchEnvelopeState::Sent(fut);
+                    match &mut batch.sendable {
+                        SendableEnvelope::Single(sendable) => {
+                            let fut = self.sender.send_batchable_ref(sendable).await?;
+                            batch.state = BatchEnvelopeState::Sent(fut);
+                        }
+                        SendableEnvelope::Batch(sendable) => {
+                            let fut = self.sender.send_batchable_ref(sendable).await?;
+                            batch.state = BatchEnvelopeState::Sent(fut);
+                        }
                     }
-                },
+                }
                 BatchEnvelopeState::Sent(_) => {
                     match Self::await_batch_outcome(batch).await {
                         Ok(outcome) => break outcome,
