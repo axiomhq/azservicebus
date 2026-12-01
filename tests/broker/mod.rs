@@ -2,7 +2,9 @@
 
 use std::{
     collections::HashMap,
+    net::Shutdown,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use fe2o3_amqp::{
@@ -11,12 +13,17 @@ use fe2o3_amqp::{
         ListenerSessionHandle, SaslAnonymousMechanism, SessionAcceptor,
     },
     types::{
+        definitions::{self, Fields, LinkError},
         messaging::{ApplicationProperties, Body, Message},
         primitives::Value,
     },
     Receiver, Sender,
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+};
 
 /// The application property a CBS or management response carries its status in.
 const STATUS_CODE: &str = "status-code";
@@ -29,6 +36,9 @@ const CBS_NODE: &str = "$cbs";
 
 /// The suffix of an entity's management node address.
 const MANAGEMENT_NODE: &str = "$management";
+
+/// How long a test waits for a Detach or a cut connection to reach the client.
+const IN_FLIGHT: Duration = Duration::from_millis(100);
 
 /// A message the broker took on a queue link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +54,13 @@ pub struct Received {
 struct State {
     /// Queue links in the order they attached, by name.
     queue_links: Vec<String>,
+    /// Closes each queue link the broker has not closed yet, by name.
+    closers: HashMap<String, oneshot::Sender<()>>,
     received: Vec<Received>,
+    /// How many connections the broker has accepted.
+    connections: usize,
+    /// A second handle on the socket of each connection not cut yet.
+    sockets: Vec<std::net::TcpStream>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -87,6 +103,36 @@ impl Broker {
     pub fn received(&self) -> Vec<Received> {
         self.state.lock().expect("broker state").received.clone()
     }
+
+    /// Closes the newest queue link as Service Bus closes an idle one, and waits for the Detach to
+    /// reach the client.
+    pub async fn close_queue_link(&self) {
+        let closer = {
+            let mut state = self.state.lock().expect("broker state");
+            let newest = state.queue_links.last().cloned().expect("a queue link");
+            state
+                .closers
+                .remove(&newest)
+                .expect("the newest queue link is open")
+        };
+        closer.send(()).expect("the queue link is served");
+        tokio::time::sleep(IN_FLIGHT).await;
+    }
+
+    /// How many connections the broker has accepted.
+    pub fn connections(&self) -> usize {
+        self.state.lock().expect("broker state").connections
+    }
+
+    /// Cuts every connection's socket, as a network failure does, and waits for the loss to reach
+    /// the client.
+    pub async fn cut_connections(&self) {
+        let sockets = std::mem::take(&mut self.state.lock().expect("broker state").sockets);
+        for socket in sockets {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        tokio::time::sleep(IN_FLIGHT).await;
+    }
 }
 
 impl Drop for Broker {
@@ -101,10 +147,25 @@ async fn listen(listener: TcpListener, state: Shared) {
         .sasl_acceptor(SaslAnonymousMechanism::new())
         .build();
     while let Ok((stream, _)) = listener.accept().await {
+        let Ok((stream, socket)) = with_socket(stream) else {
+            continue;
+        };
         if let Ok(connection) = acceptor.accept(stream).await {
+            {
+                let mut state = state.lock().expect("broker state");
+                state.connections += 1;
+                state.sockets.push(socket);
+            }
             tokio::spawn(serve_connection(connection, Arc::clone(&state)));
         }
     }
+}
+
+/// The stream, with a second handle on its socket to cut it by.
+fn with_socket(stream: TcpStream) -> std::io::Result<(TcpStream, std::net::TcpStream)> {
+    let stream = stream.into_std()?;
+    let socket = stream.try_clone()?;
+    Ok((TcpStream::from_std(stream)?, socket))
 }
 
 async fn serve_connection(mut connection: ListenerConnectionHandle, state: Shared) {
@@ -181,24 +242,46 @@ async fn answer(mut requests: Receiver, mut replies: Sender) {
     let _ = replies.close().await;
 }
 
-/// Takes every message on a queue link.
+/// Takes every message on a queue link until the broker closes it.
 async fn take_messages(mut queue: Receiver, state: Shared) {
     let link = queue.name().to_string();
-    state
-        .lock()
-        .expect("broker state")
-        .queue_links
-        .push(link.clone());
-    while let Ok(delivery) = queue.recv::<Body<Value>>().await {
-        // Recorded before the accept, so a send that has returned is recorded.
-        state.lock().expect("broker state").received.push(Received {
-            link: link.clone(),
-            body: text(delivery.body()),
-        });
-        if queue.accept(&delivery).await.is_err() {
-            return;
+    let (closer, mut close) = oneshot::channel();
+    {
+        let mut state = state.lock().expect("broker state");
+        state.queue_links.push(link.clone());
+        state.closers.insert(link.clone(), closer);
+    }
+    loop {
+        tokio::select! {
+            delivery = queue.recv::<Body<Value>>() => {
+                let Ok(delivery) = delivery else {
+                    return;
+                };
+                // Recorded before the accept, so a send that has returned is recorded.
+                state.lock().expect("broker state").received.push(Received {
+                    link: link.clone(),
+                    body: text(delivery.body()),
+                });
+                if queue.accept(&delivery).await.is_err() {
+                    return;
+                }
+            }
+            Ok(()) = &mut close => {
+                // fe2o3 takes the link's credit away before it sends the Detach.
+                let _ = queue.close_with_error(idle_timeout()).await;
+                return;
+            }
         }
     }
+}
+
+/// The error Service Bus closes a link with once it has been idle for ten minutes.
+fn idle_timeout() -> definitions::Error {
+    definitions::Error::new(
+        LinkError::DetachForced,
+        "AmqpMessagePublisher.IdleTimerExpired: Idle timeout: 00:10:00".to_string(),
+        None::<Fields>,
+    )
 }
 
 /// The body's data sections as text.

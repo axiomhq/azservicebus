@@ -3,9 +3,8 @@
 use fe2o3_amqp::{
     connection::{self, OpenError},
     link::{
-        DetachError, DetachThenResumeReceiverError, DetachThenResumeSenderError,
-        IllegalLinkStateError, LinkStateError, ReceiverAttachError, ReceiverResumeErrorKind,
-        RecvError, SendError, SenderAttachError, SenderResumeErrorKind,
+        DetachError, DetachThenResumeReceiverError, IllegalLinkStateError, LinkStateError,
+        ReceiverAttachError, ReceiverResumeErrorKind, RecvError, SendError, SenderAttachError,
     },
     session::{self, BeginError},
 };
@@ -313,13 +312,9 @@ pub(crate) enum RecoverSenderError {
     #[error(transparent)]
     ManagementLinkAttach(#[from] AttachError),
 
-    /// Error detaching the current sender link
+    /// Error attaching the sender link that replaces the recovering one
     #[error(transparent)]
-    SenderDetach(#[from] DetachError),
-
-    /// Error attaching the sender link to new session
-    #[error(transparent)]
-    SenderResume(#[from] SenderResumeErrorKind),
+    SenderAttach(SenderAttachError),
 
     /// Error with CBS auth the recovering sender link
     #[error(transparent)]
@@ -356,11 +351,15 @@ impl From<AmqpConnectionScopeError> for RecoverSenderError {
     }
 }
 
-impl From<DetachThenResumeSenderError> for RecoverSenderError {
-    fn from(value: DetachThenResumeSenderError) -> Self {
-        match value {
-            DetachThenResumeSenderError::Detach(err) => RecoverSenderError::SenderDetach(err),
-            DetachThenResumeSenderError::Resume(err) => RecoverSenderError::SenderResume(err),
+impl From<OpenSenderError> for RecoverSenderError {
+    fn from(err: OpenSenderError) -> Self {
+        match err {
+            OpenSenderError::ConnectionScopeDisposed => RecoverSenderError::ConnectionScopeDisposed,
+            OpenSenderError::ManagementLinkAttach(err) => {
+                RecoverSenderError::ManagementLinkAttach(err)
+            }
+            OpenSenderError::SenderAttach(err) => RecoverSenderError::SenderAttach(err),
+            OpenSenderError::CbsAuth(err) => RecoverSenderError::CbsAuth(err),
         }
     }
 }
@@ -855,5 +854,47 @@ impl ServiceBusRetryPolicyError for CreateRuleError {
 
     fn is_scope_disposed(&self) -> bool {
         matches!(self, Self::ConnectionScopeDisposed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use azure_core::error::ErrorKind;
+    use fe2o3_amqp::link::SenderAttachError;
+    use fe2o3_amqp_management::error::AttachError;
+
+    use super::{CbsAuthError, OpenSenderError, RecoverSenderError};
+    use crate::primitives::service_bus_retry_policy::ServiceBusRetryPolicyError;
+
+    /// A failure to open the replacing sender link keeps its kind in recovery, and only a disposed
+    /// scope reads as disposed, which is what ends the retries.
+    #[test]
+    fn a_failed_link_open_keeps_its_kind_in_recovery() {
+        let token = azure_core::Error::new(ErrorKind::Other, std::io::Error::other("no token"));
+        let disposed = RecoverSenderError::from(OpenSenderError::ConnectionScopeDisposed);
+        let management = RecoverSenderError::from(OpenSenderError::ManagementLinkAttach(
+            AttachError::Sender(SenderAttachError::IllegalState),
+        ));
+        let sender = RecoverSenderError::from(OpenSenderError::SenderAttach(
+            SenderAttachError::IllegalState,
+        ));
+        let cbs = RecoverSenderError::from(OpenSenderError::CbsAuth(
+            CbsAuthError::TokenCredential(token),
+        ));
+
+        assert!(matches!(
+            disposed,
+            RecoverSenderError::ConnectionScopeDisposed
+        ));
+        assert!(matches!(
+            management,
+            RecoverSenderError::ManagementLinkAttach(_)
+        ));
+        assert!(matches!(sender, RecoverSenderError::SenderAttach(_)));
+        assert!(matches!(cbs, RecoverSenderError::CbsAuth(_)));
+        assert!(disposed.is_scope_disposed());
+        assert!(![management, sender, cbs]
+            .iter()
+            .any(|error| error.is_scope_disposed()));
     }
 }
