@@ -162,7 +162,7 @@ fn is_request_node(address: &str) -> bool {
 async fn answer(mut requests: Receiver, mut replies: Sender) {
     while let Ok(request) = requests.recv::<Body<Value>>().await {
         if requests.accept(&request).await.is_err() {
-            return;
+            break;
         }
         let reply = Message::builder()
             .application_properties(
@@ -173,9 +173,12 @@ async fn answer(mut requests: Receiver, mut replies: Sender) {
             .value(Value::Null)
             .build();
         if replies.send(reply).await.is_err() {
-            return;
+            break;
         }
     }
+    // Closed rather than dropped, so the client's Detach for either link still reaches it.
+    let _ = requests.close().await;
+    let _ = replies.close().await;
 }
 
 /// Takes every message on a queue link.
