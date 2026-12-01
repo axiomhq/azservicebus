@@ -12,9 +12,10 @@ use fe2o3_amqp::{
         ConnectionAcceptor, LinkAcceptor, LinkEndpoint, ListenerConnectionHandle,
         ListenerSessionHandle, SaslAnonymousMechanism, SessionAcceptor,
     },
+    link::delivery::Delivery,
     types::{
-        definitions::{self, Fields, LinkError},
-        messaging::{ApplicationProperties, Body, Message},
+        definitions::{self, Fields, LinkError, MessageFormat},
+        messaging::{message::__private::Deserializable, ApplicationProperties, Body, Message},
         primitives::Value,
     },
     Receiver, Sender,
@@ -36,6 +37,9 @@ const CBS_NODE: &str = "$cbs";
 
 /// The suffix of an entity's management node address.
 const MANAGEMENT_NODE: &str = "$management";
+
+/// The message format of a Service Bus batch, whose data sections each hold an encoded message.
+const BATCHED_FORMAT: MessageFormat = 0x8001_3700;
 
 /// How long a test waits for a Detach or a cut connection to reach the client.
 const IN_FLIGHT: Duration = Duration::from_millis(100);
@@ -258,10 +262,14 @@ async fn take_messages(mut queue: Receiver, state: Shared) {
                     return;
                 };
                 // Recorded before the accept, so a send that has returned is recorded.
-                state.lock().expect("broker state").received.push(Received {
-                    link: link.clone(),
-                    body: text(delivery.body()),
-                });
+                state
+                    .lock()
+                    .expect("broker state")
+                    .received
+                    .extend(bodies(&delivery).into_iter().map(|body| Received {
+                        link: link.clone(),
+                        body,
+                    }));
                 if queue.accept(&delivery).await.is_err() {
                     return;
                 }
@@ -282,6 +290,22 @@ fn idle_timeout() -> definitions::Error {
         "AmqpMessagePublisher.IdleTimerExpired: Idle timeout: 00:10:00".to_string(),
         None::<Fields>,
     )
+}
+
+/// The bodies a delivery carries: its own, or one per message of a Service Bus batch.
+fn bodies(delivery: &Delivery<Body<Value>>) -> Vec<String> {
+    match delivery.body() {
+        Body::Data(sections) if *delivery.message_format() == Some(BATCHED_FORMAT) => sections
+            .iter()
+            .map(|section| {
+                match serde_amqp::from_slice::<Deserializable<Message<Body<Value>>>>(&section.0) {
+                    Ok(Deserializable(message)) => text(&message.body),
+                    Err(error) => format!("undecodable batch message: {error}"),
+                }
+            })
+            .collect(),
+        body => vec![text(body)],
+    }
 }
 
 /// The body's data sections as text.

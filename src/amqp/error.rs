@@ -569,6 +569,10 @@ pub(crate) enum AmqpSendError {
     /// The operation timed out
     #[error(transparent)]
     Elapsed(#[from] Elapsed),
+
+    /// The link the remote detached could not be replaced
+    #[error(transparent)]
+    Recover(#[from] RecoverSenderError),
 }
 
 impl ServiceBusRetryPolicyError for LinkStateError {
@@ -631,7 +635,7 @@ impl ServiceBusRetryPolicyError for AmqpSendError {
     }
 
     fn is_scope_disposed(&self) -> bool {
-        false
+        matches!(self, Self::Recover(err) if err.is_scope_disposed())
     }
 }
 
@@ -863,7 +867,7 @@ mod tests {
     use fe2o3_amqp::link::SenderAttachError;
     use fe2o3_amqp_management::error::AttachError;
 
-    use super::{CbsAuthError, OpenSenderError, RecoverSenderError};
+    use super::{AmqpSendError, CbsAuthError, OpenSenderError, RecoverSenderError};
     use crate::primitives::service_bus_retry_policy::ServiceBusRetryPolicyError;
 
     /// A failure to open the replacing sender link keeps its kind in recovery, and only a disposed
@@ -896,5 +900,18 @@ mod tests {
         assert!(![management, sender, cbs]
             .iter()
             .any(|error| error.is_scope_disposed()));
+    }
+
+    /// A send whose detached link could not be replaced is retried unless the scope is disposed.
+    #[test]
+    fn a_failed_link_replacement_is_retried_unless_disposed() {
+        let disposed = AmqpSendError::Recover(RecoverSenderError::ConnectionScopeDisposed);
+        let attach = AmqpSendError::Recover(RecoverSenderError::SenderAttach(
+            SenderAttachError::IllegalState,
+        ));
+
+        assert!(disposed.is_scope_disposed());
+        assert!(!attach.is_scope_disposed());
+        assert!(attach.should_retry());
     }
 }

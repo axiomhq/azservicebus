@@ -2,6 +2,7 @@ use fe2o3_amqp::link::DetachError;
 use fe2o3_amqp_management::error::Error as ManagementError;
 use fe2o3_amqp_types::messaging::Outcome;
 use fe2o3_amqp_types::primitives::Array;
+use futures_util::FutureExt;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use tokio::sync::{Mutex, mpsc};
@@ -107,16 +108,23 @@ impl AmqpSender {
     ) -> Result<(), AmqpSendError> {
         let outcome = loop {
             match &mut batch.state {
-                BatchEnvelopeState::NotSent => match &mut batch.sendable {
-                    SendableEnvelope::Single(sendable) => {
-                        let fut = self.sender.send_batchable_ref(sendable).await?;
-                        batch.state = BatchEnvelopeState::Sent(fut);
+                BatchEnvelopeState::NotSent => {
+                    // A Detach waits unread until a send, so the link is replaced before the transfer.
+                    if let Some(error) = self.sender.on_detach().now_or_never() {
+                        log::debug!("Replacing a sender link the remote has detached: {error}");
+                        self.recover().await?;
                     }
-                    SendableEnvelope::Batch(sendable) => {
-                        let fut = self.sender.send_batchable_ref(sendable).await?;
-                        batch.state = BatchEnvelopeState::Sent(fut);
+                    match &mut batch.sendable {
+                        SendableEnvelope::Single(sendable) => {
+                            let fut = self.sender.send_batchable_ref(sendable).await?;
+                            batch.state = BatchEnvelopeState::Sent(fut);
+                        }
+                        SendableEnvelope::Batch(sendable) => {
+                            let fut = self.sender.send_batchable_ref(sendable).await?;
+                            batch.state = BatchEnvelopeState::Sent(fut);
+                        }
                     }
-                },
+                }
                 BatchEnvelopeState::Sent(_) => {
                     match Self::await_batch_outcome(batch).await {
                         Ok(outcome) => break outcome,
